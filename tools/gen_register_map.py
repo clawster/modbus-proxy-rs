@@ -34,6 +34,13 @@ CORRECTIONS = {
     31023: {"type": "s16"},
 }
 
+# Writes within this distance (in the register's unit) of the last logged
+# value are only logged at debug: controllers adjust these constantly.
+LOG_TOLERANCES = {
+    40032: 0.2,  # plant_ess_max_charging_limit
+    40034: 0.2,  # plant_ess_max_discharging_limit
+}
+
 
 def unit(node):
     if isinstance(node, ast.Constant):
@@ -69,6 +76,8 @@ def registers(tree):
             if "description" in kw:
                 entry["description"] = ast.literal_eval(kw["description"])
             entry.update(CORRECTIONS.get(entry["address"], {}))
+            if entry["address"] in LOG_TOLERANCES:
+                entry["log_tolerance"] = LOG_TOLERANCES[entry["address"]]
             yield entry
 
 

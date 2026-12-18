@@ -33,6 +33,30 @@ struct Register {
     name: String,
     #[serde(default)]
     description: String,
+    /// Writes within this distance (in `unit`) of the last logged value
+    /// count as repeats
+    #[serde(default)]
+    log_tolerance: f64,
+}
+
+/// Log line describing a register access.
+#[derive(Debug)]
+pub(crate) struct Line {
+    pub(crate) text: String,
+    /// Unscaled value, `None` if not numeric or not fully accessed
+    pub(crate) raw: Option<i128>,
+    /// `log_tolerance` in the scale of `raw`
+    pub(crate) tolerance: i128,
+}
+
+impl From<String> for Line {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            raw: None,
+            tolerance: 0,
+        }
+    }
 }
 
 impl Register {
@@ -46,15 +70,23 @@ impl Register {
         }
     }
 
-    /// Value of the register in `words` (big endian, high word first),
-    /// scaled by the gain and with its unit.
-    fn value(&self, words: &[u16]) -> String {
+    /// Unscaled number in `words` (big endian, high word first), `None`
+    /// for strings.
+    fn raw(&self, words: &[u16]) -> Option<i128> {
         let unsigned = words.iter().fold(0u64, |acc, w| acc << 16 | u64::from(*w));
-        let raw = match self.kind {
-            Kind::String => return format!("{:?}", text(words)),
-            Kind::U16 | Kind::U32 | Kind::U64 => i128::from(unsigned),
-            Kind::S16 => i128::from(unsigned as u16 as i16),
-            Kind::S32 => i128::from(unsigned as u32 as i32),
+        match self.kind {
+            Kind::String => None,
+            Kind::U16 | Kind::U32 | Kind::U64 => Some(i128::from(unsigned)),
+            Kind::S16 => Some(i128::from(unsigned as u16 as i16)),
+            Kind::S32 => Some(i128::from(unsigned as u32 as i32)),
+        }
+    }
+
+    /// Value of the register in `words`, scaled by the gain and with its
+    /// unit.
+    fn value(&self, words: &[u16]) -> String {
+        let Some(raw) = self.raw(words) else {
+            return format!("{:?}", text(words));
         };
         let value = if self.gain == 1 {
             raw.to_string()
@@ -99,6 +131,11 @@ impl RegisterMap {
                     format!("{}: register {} has invalid count or gain", path, address).into(),
                 );
             }
+            if register.log_tolerance < 0.0 {
+                return Err(
+                    format!("{}: register {} has negative log_tolerance", path, address).into(),
+                );
+            }
             if registers.insert(address, register).is_some() {
                 return Err(format!("{}: register {} defined twice", path, address).into());
             }
@@ -108,7 +145,7 @@ impl RegisterMap {
 
     /// One line per known register touched by `request`, decoded from
     /// the values read or written.
-    pub(crate) fn describe(&self, request: &[u8], reply: &[u8]) -> Vec<String> {
+    pub(crate) fn describe(&self, request: &[u8], reply: &[u8]) -> Vec<Line> {
         let (unit, write, address, values) = match parse(request, reply) {
             None => return vec![],
             Some(Transaction::Exception {
@@ -122,7 +159,8 @@ impl RegisterMap {
                     function,
                     code,
                     exception_name(code)
-                )]
+                )
+                .into()]
             }
             Some(Transaction::Access {
                 unit,
@@ -133,20 +171,23 @@ impl RegisterMap {
         };
         let op = if write { "write" } else { "read" };
         let end = u32::from(address) + values.len() as u32;
-        let lines: Vec<String> = self
+        let lines: Vec<Line> = self
             .registers
             .range(address..)
             .take_while(|(a, _)| u32::from(**a) < end)
             .map(|(a, register)| {
                 let offset = usize::from(a - address);
-                let value = values
-                    .get(offset..offset + usize::from(register.count))
-                    .map_or("<partial>".to_string(), |words| register.value(words));
-                let mut line = format!("unit {} {} {} {} = {}", unit, op, a, register.name, value);
+                let words = values.get(offset..offset + usize::from(register.count));
+                let value = words.map_or("<partial>".to_string(), |words| register.value(words));
+                let mut text = format!("unit {} {} {} {} = {}", unit, op, a, register.name, value);
                 if !register.description.is_empty() {
-                    line = format!("{} ({})", line, register.description);
+                    text = format!("{} ({})", text, register.description);
                 }
-                line
+                Line {
+                    text,
+                    raw: words.and_then(|words| register.raw(words)),
+                    tolerance: (register.log_tolerance * f64::from(register.gain)).round() as i128,
+                }
             })
             .collect();
         if lines.is_empty() {
@@ -156,7 +197,8 @@ impl RegisterMap {
                 op,
                 address,
                 values.len()
-            )];
+            )
+            .into()];
         }
         lines
     }
@@ -167,6 +209,12 @@ mod tests {
     use super::*;
     use crate::modbus::tests::adu;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    impl PartialEq<&str> for Line {
+        fn eq(&self, text: &&str) -> bool {
+            self.text == *text
+        }
+    }
 
     fn map(json: &str) -> Result<RegisterMap> {
         static N: AtomicUsize = AtomicUsize::new(0);
@@ -190,7 +238,7 @@ mod tests {
         {"address": 110, "count": 3, "type": "string", "gain": 1, "name": "serial", "extra": "ignored"}
     ]}"#;
 
-    fn read(map: &RegisterMap, address: u16, data: &[u16]) -> Vec<String> {
+    fn read(map: &RegisterMap, address: u16, data: &[u16]) -> Vec<Line> {
         let request = adu(
             1,
             &[
@@ -286,6 +334,13 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("register 1 defined twice"));
+        let err = map(
+            r#"{"registers": [{"address": 1, "count": 1, "type": "u16", "gain": 1, "name": "x", "log_tolerance": -1}]}"#,
+        );
+        assert!(err
+            .unwrap_err()
+            .to_string()
+            .contains("register 1 has negative log_tolerance"));
     }
 
     #[test]
@@ -302,6 +357,14 @@ mod tests {
               (Grid Active Power (>0 buy from grid; <0 sell to grid))"
             ]
         );
+        // 200 W tolerance on the charging and discharging limits
+        for address in [40032u16, 40034] {
+            let [high, low] = address.to_be_bytes();
+            let request = adu(247, &[16, high, low, 0, 2, 4, 0, 0, 0x36, 0x56]);
+            let lines = map.describe(&request, &adu(247, &[16, high, low, 0, 2]));
+            assert_eq!(lines.len(), 1);
+            assert_eq!((lines[0].raw, lines[0].tolerance), (Some(13910), 200));
+        }
         // power factor is signed (corrected against the protocol PDF)
         let request = adu(1, &[3, 0x79, 0x2f, 0, 1]);
         let reply = adu(1, &[3, 2, 0xfc, 0x49]);

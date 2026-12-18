@@ -168,12 +168,13 @@ Reads (functions 3/4), writes (6/16) and exception replies are described.
 The lines are logged under the `modbus_proxy_rs::registers` target: reads
 at `debug` (clients poll constantly), writes at `info` and exception
 replies at `warn`. A write repeating the last value written to a register by
-the same client is logged at `debug` too. To see reads and repeated writes use
+the same client is logged at `debug` too, as is one within the register's
+`log_tolerance` of the last logged value. To see reads and repeated writes use
 `RUST_LOG=info,modbus_proxy_rs::registers=debug`.
 
 A register map is a JSON file listing `address`, `count`, `type` (`u16`,
-`s16`, `u32`, `s32`, `u64`, `string`), `gain`, and optionally `unit`, `name`
-and `description` per register; see [registers/](./registers). The proxy
+`s16`, `u32`, `s32`, `u64`, `string`), `gain`, `name`, and optionally `unit`,
+`description` and `log_tolerance` (in `unit`, default 0) per register; see [registers/](./registers). The proxy
 refuses to start if a configured map can't be loaded.
 
 ### Sigenergy
@@ -192,7 +193,8 @@ $ python3 -I tools/gen_register_map.py \
 The generator only parses the Python source, it doesn't import it, so Home
 Assistant isn't needed. It also applies corrections checked against the
 Sigenergy protocol document (e.g. the inverter power factor at 31023 is
-signed), listed in `CORRECTIONS` in the script.
+signed), listed in `CORRECTIONS` in the script, and sets a `log_tolerance` of
+200 W on the plant's ESS charging and discharging limits (`LOG_TOLERANCES`).
 
 ## Docker
 

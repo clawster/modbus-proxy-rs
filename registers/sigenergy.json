@@ -3407,7 +3407,8 @@
    "name": "plant_ess_max_charging_limit",
    "group": "plant_parameter",
    "unit": "kW",
-   "description": "ESS max charging limit"
+   "description": "ESS max charging limit",
+   "log_tolerance": 0.2
   },
   {
    "address": 40034,
@@ -3418,7 +3419,8 @@
    "name": "plant_ess_max_discharging_limit",
    "group": "plant_parameter",
    "unit": "kW",
-   "description": "ESS max discharging limit"
+   "description": "ESS max discharging limit",
+   "log_tolerance": 0.2
   },
   {
    "address": 40036,

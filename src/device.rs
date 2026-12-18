@@ -14,7 +14,7 @@ use tokio::time::{interval_at, timeout, Instant, Interval};
 
 use crate::frame::{read_frame, set_nodelay, split_connection, Frame, TcpReader, TcpWriter};
 use crate::modbus::{is_exception, request_kind, Kind};
-use crate::registers::RegisterMap;
+use crate::registers::{Line, RegisterMap};
 use crate::settings::Modbus;
 use crate::stats::Stats;
 use crate::timeouts::DEVICE_IO_TIMEOUT;
@@ -50,27 +50,40 @@ async fn tick(ticker: &mut Option<Interval>) -> Duration {
     }
 }
 
-/// Last write of each register, to tell changes from repeats.
+struct LastWrite {
+    client: SocketAddr,
+    value: String,
+    raw: Option<i128>,
+}
+
+/// Last logged write of each register, to tell changes from repeats.
 #[derive(Default)]
-struct LastWrites(HashMap<String, (SocketAddr, String)>);
+struct LastWrites(HashMap<String, LastWrite>);
 
 impl LastWrites {
-    /// Record a write described by `line` (`<register> = <value>`). False
-    /// if the last write of the register had the same value and client.
-    fn changed(&mut self, client: SocketAddr, line: &str) -> bool {
-        let (register, value) = line.split_once(" = ").unwrap_or((line, ""));
-        match self.0.get_mut(register) {
-            Some((c, v)) if *c == client && v == value => false,
-            Some(last) => {
-                *last = (client, value.to_string());
-                true
-            }
-            None => {
-                self.0
-                    .insert(register.to_string(), (client, value.to_string()));
-                true
+    /// Whether a write described by `line` (`<register> = <value>`) is to
+    /// be logged, and if so record it. False if the last logged write of
+    /// the register had the same client and a value within the tolerance.
+    fn changed(&mut self, client: SocketAddr, line: &Line) -> bool {
+        let (register, value) = line.text.split_once(" = ").unwrap_or((&line.text, ""));
+        if let Some(last) = self.0.get(register) {
+            let same = match (last.raw, line.raw) {
+                (Some(a), Some(b)) => (a - b).abs() <= line.tolerance,
+                _ => last.value == value,
+            };
+            if same && last.client == client {
+                return false;
             }
         }
+        self.0.insert(
+            register.to_string(),
+            LastWrite {
+                client,
+                value: value.to_string(),
+                raw: line.raw,
+            },
+        );
+        true
     }
 }
 
@@ -175,7 +188,7 @@ impl Device {
                 } else {
                     Level::Debug
                 };
-                log!(target: "modbus_proxy_rs::registers", level, "{} -> {}: {}", client, self.name, line);
+                log!(target: "modbus_proxy_rs::registers", level, "{} -> {}: {}", client, self.name, line.text);
             }
         }
         channel
@@ -275,20 +288,43 @@ mod tests {
     fn repeated_writes() {
         let a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
         let b: SocketAddr = "10.0.0.2:1000".parse().unwrap();
-        let mut last = LastWrites::default();
-        assert!(last.changed(a, "unit 1 write 100 mode = 5"));
-        assert!(!last.changed(a, "unit 1 write 100 mode = 5"));
+        let mut writes = LastWrites::default();
+        let mut changed = |client, text: &str| writes.changed(client, &text.to_string().into());
+        assert!(changed(a, "unit 1 write 100 mode = 5"));
+        assert!(!changed(a, "unit 1 write 100 mode = 5"));
         // other registers and units are independent
-        assert!(last.changed(a, "unit 1 write 101 limit = 5"));
-        assert!(last.changed(a, "unit 2 write 100 mode = 5"));
-        assert!(!last.changed(a, "unit 1 write 100 mode = 5"));
+        assert!(changed(a, "unit 1 write 101 limit = 5"));
+        assert!(changed(a, "unit 2 write 100 mode = 5"));
+        assert!(!changed(a, "unit 1 write 100 mode = 5"));
         // another value, another client, and back
-        assert!(last.changed(a, "unit 1 write 100 mode = 6"));
-        assert!(last.changed(b, "unit 1 write 100 mode = 6"));
-        assert!(last.changed(a, "unit 1 write 100 mode = 6"));
+        assert!(changed(a, "unit 1 write 100 mode = 6"));
+        assert!(changed(b, "unit 1 write 100 mode = 6"));
+        assert!(changed(a, "unit 1 write 100 mode = 6"));
         // lines without a value
-        assert!(last.changed(a, "unit 1 write 108+2: no known registers"));
-        assert!(!last.changed(a, "unit 1 write 108+2: no known registers"));
+        assert!(changed(a, "unit 1 write 108+2: no known registers"));
+        assert!(!changed(a, "unit 1 write 108+2: no known registers"));
+    }
+
+    #[test]
+    fn writes_within_tolerance() {
+        let client: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let mut last = LastWrites::default();
+        let mut changed = |raw: i128| {
+            let line = Line {
+                text: format!("unit 1 write 100 limit = {}", raw),
+                raw: Some(raw),
+                tolerance: 200,
+            };
+            last.changed(client, &line)
+        };
+        assert!(changed(1000));
+        assert!(!changed(1200));
+        assert!(!changed(800));
+        // slow drift is compared with the last logged value
+        assert!(!changed(1150));
+        assert!(changed(1201));
+        assert!(!changed(1001));
+        assert!(changed(1000));
     }
 
     #[tokio::test]
