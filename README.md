@@ -25,7 +25,7 @@ On top of the original it adds:
 
 ## Installation
 
-Build from source (needs Rust 1.99 or newer):
+Build from source (needs Rust 1.100 or newer):
 
 ```bash
 $ cargo install --git https://github.com/clawster/modbus-proxy-rs

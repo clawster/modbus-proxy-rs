@@ -1,4 +1,4 @@
-FROM rust:1.99-slim-trixie as build
+FROM rust:1.100-slim-trixie as build
 
 # 1. Prepare to build using musl
 ENV RUSTFLAGS='-C linker=x86_64-linux-gnu-gcc'
