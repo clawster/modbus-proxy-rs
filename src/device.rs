@@ -1,6 +1,7 @@
 //! The modbus device side: a single task owns the device connection and
 //! serves requests from all clients, one at a time, through a channel.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +50,30 @@ async fn tick(ticker: &mut Option<Interval>) -> Duration {
     }
 }
 
+/// Last write of each register, to tell changes from repeats.
+#[derive(Default)]
+struct LastWrites(HashMap<String, (SocketAddr, String)>);
+
+impl LastWrites {
+    /// Record a write described by `line` (`<register> = <value>`). False
+    /// if the last write of the register had the same value and client.
+    fn changed(&mut self, client: SocketAddr, line: &str) -> bool {
+        let (register, value) = line.split_once(" = ").unwrap_or((line, ""));
+        match self.0.get_mut(register) {
+            Some((c, v)) if *c == client && v == value => false,
+            Some(last) => {
+                *last = (client, value.to_string());
+                true
+            }
+            None => {
+                self.0
+                    .insert(register.to_string(), (client, value.to_string()));
+                true
+            }
+        }
+    }
+}
+
 pub(crate) struct Device {
     url: String,
     /// Name in the register log
@@ -56,6 +81,7 @@ pub(crate) struct Device {
     registers: Option<Arc<RegisterMap>>,
     stream: Option<(TcpReader, TcpWriter)>,
     stats: Stats,
+    last_writes: LastWrites,
 }
 
 impl Device {
@@ -66,6 +92,7 @@ impl Device {
             registers,
             stream: None,
             stats: Stats::default(),
+            last_writes: LastWrites::default(),
         }
     }
 
@@ -138,15 +165,16 @@ impl Device {
         let reply = result?;
         debug!("modbus reply {}: {:?}", self.url, &reply[..]);
         if let Some(registers) = &self.registers {
-            // reads are polled constantly: only writes and failures by default
-            let level = if failed {
-                Level::Warn
-            } else if kind == Kind::Write {
-                Level::Info
-            } else {
-                Level::Debug
-            };
+            // reads are polled and writes often repeated constantly: only
+            // changed writes and failures by default
             for line in registers.describe(&frame, &reply) {
+                let level = if failed {
+                    Level::Warn
+                } else if kind == Kind::Write && self.last_writes.changed(client, &line) {
+                    Level::Info
+                } else {
+                    Level::Debug
+                };
                 log!(target: "modbus_proxy_rs::registers", level, "{} -> {}: {}", client, self.name, line);
             }
         }
@@ -241,6 +269,26 @@ mod tests {
         drop(server);
         sleep(Duration::from_millis(50)).await;
         device
+    }
+
+    #[test]
+    fn repeated_writes() {
+        let a: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:1000".parse().unwrap();
+        let mut last = LastWrites::default();
+        assert!(last.changed(a, "unit 1 write 100 mode = 5"));
+        assert!(!last.changed(a, "unit 1 write 100 mode = 5"));
+        // other registers and units are independent
+        assert!(last.changed(a, "unit 1 write 101 limit = 5"));
+        assert!(last.changed(a, "unit 2 write 100 mode = 5"));
+        assert!(!last.changed(a, "unit 1 write 100 mode = 5"));
+        // another value, another client, and back
+        assert!(last.changed(a, "unit 1 write 100 mode = 6"));
+        assert!(last.changed(b, "unit 1 write 100 mode = 6"));
+        assert!(last.changed(a, "unit 1 write 100 mode = 6"));
+        // lines without a value
+        assert!(last.changed(a, "unit 1 write 108+2: no known registers"));
+        assert!(!last.changed(a, "unit 1 write 108+2: no known registers"));
     }
 
     #[tokio::test]

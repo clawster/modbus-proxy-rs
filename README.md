@@ -167,7 +167,8 @@ the device `name`.
 Reads (functions 3/4), writes (6/16) and exception replies are described.
 The lines are logged under the `modbus_proxy_rs::registers` target: reads
 at `debug` (clients poll constantly), writes at `info` and exception
-replies at `warn`. To see reads as well use
+replies at `warn`. A write repeating the last value written to a register by
+the same client is logged at `debug` too. To see reads and repeated writes use
 `RUST_LOG=info,modbus_proxy_rs::registers=debug`.
 
 A register map is a JSON file listing `address`, `count`, `type` (`u16`,
